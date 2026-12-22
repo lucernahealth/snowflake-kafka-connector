@@ -29,6 +29,16 @@ public abstract class TableSchemaResolver {
     this.columnTypeMapper = columnTypeMapper;
   }
 
+  private static final Map<String, String> LUCERNA_TYPES =
+      ImmutableMap.of(
+          "io.debezium.time.ZonedTimestamp", "TIMESTAMP_TZ",
+          "io.debezium.time.ZonedTime", "TIME",
+          "io.debezium.time.Date", "DATE",
+          "io.debezium.time.Time", "TIME(3)",
+          "io.debezium.time.MicroTime", "TIME(6)",
+          "io.debezium.time.Timestamp", "TIMESTAMP_NTZ(3)",
+          "io.debezium.time.MicroTimestamp", "TIMESTAMP_NTZ(6)");
+
   /**
    * With the list of columns, collect their data types from either the schema or the data itself
    *
@@ -118,17 +128,26 @@ public abstract class TableSchemaResolver {
    */
   private Map<String, ColumnInfos> getFullSchemaMapFromRecord(SinkRecord record) {
     Map<String, ColumnInfos> schemaMap = new HashMap<>();
+    // The record's Connect schema can lack connect.name, so read it from the registry schema.
+    org.apache.avro.Schema avroSchema =
+        FetchSchemaClient.getInstance().getSchema(record.topic() + "-value");
     Schema schema = record.valueSchema();
     if (schema != null && schema.fields() != null) {
       for (Field field : schema.fields()) {
+        String connectName = null;
+        if (avroSchema != null && avroSchema.getField(field.name()) != null) {
+          connectName = extractConnectNameFromAvroField(avroSchema.getField(field.name()).schema());
+        }
         String columnType =
-            columnTypeMapper.mapToColumnType(field.schema().type(), field.schema().name());
+            connectName != null && LUCERNA_TYPES.containsKey(connectName)
+                ? LUCERNA_TYPES.get(connectName)
+                : columnTypeMapper.mapToColumnType(field.schema().type(), field.schema().name());
         LOGGER.info(
-            "Got the data type for field:{}, schemaName:{}, schemaDoc: {} kafkaType:{},"
+            "Got the data type for field:{}, schemaName:{}, connect.name: {} kafkaType:{},"
                 + " columnType:{}",
             field.name(),
             field.schema().name(),
-            field.schema().doc(),
+            connectName != null ? connectName : "N/A",
             field.schema().type(),
             columnType);
 
@@ -136,6 +155,25 @@ public abstract class TableSchemaResolver {
       }
     }
     return schemaMap;
+  }
+
+  /** Returns connect.name of a field schema, or of the non-null branch of a nullable union. */
+  private String extractConnectNameFromAvroField(org.apache.avro.Schema fieldSchema) {
+    String connectName = fieldSchema.getProp("connect.name");
+    if (connectName != null) {
+      return connectName;
+    }
+    if (fieldSchema.getType() == org.apache.avro.Schema.Type.UNION) {
+      for (org.apache.avro.Schema unionType : fieldSchema.getTypes()) {
+        if (unionType.getType() != org.apache.avro.Schema.Type.NULL) {
+          connectName = unionType.getProp("connect.name");
+          if (connectName != null) {
+            return connectName;
+          }
+        }
+      }
+    }
+    return null;
   }
 
   /** Try to infer the data type from the data */
