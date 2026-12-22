@@ -6,7 +6,7 @@ What we change from upstream:
 
 - The column-type patch (below).
 - `push-build.sh`, which builds and publishes the jar.
-- `pom_confluent.xml` uses bcpkix-fips 1.0.3 with scope `provided`. The Connect plugin folder in streaming-apps ships the bc-fips and bcpkix-fips jars, so this jar must not bundle Bouncy Castle. The ingest SDK does carry Bouncy Castle classes under `META-INF/versions/`, but Java only loads those when the jar manifest sets `Multi-Release: true`, and ours does not. `push-build.sh build` checks both.
+- `pom_confluent.xml` uses bcpkix-fips 1.0.3 with scope `provided`. The Connect plugin folder in streaming-apps ships the bc-fips and bcpkix-fips jars, so this jar must not bundle Bouncy Castle. The ingest SDK does carry Bouncy Castle classes under `META-INF/versions/`, but Java only loads those when the jar manifest sets `Multi-Release: true`, and ours does not. `push-build.sh` checks both.
 - The upstream GitHub workflows are removed.
 
 ## The column-type patch
@@ -33,13 +33,12 @@ The patch reads the latest value schema through a client that caches it for up t
 
 ## Build and publish
 
-You need Docker Desktop, git, `unzip`, and AWS CLI v2.17.34 or later (the first release with `aws s3api put-object --if-none-match`). Build and publish from the merged commit, so the commit stored with the jar is the reviewed one. Docker Desktop is needed because the build container runs as root; on a Linux host `target/` would end up owned by root.
+You need Docker Desktop, git, `unzip`, and AWS CLI v2.17.34 or later (the first release with `aws s3api put-object --if-none-match`). Docker Desktop is needed because the build container runs as root; on a Linux host `target/` would end up owned by root.
 
-1. Check out the merged commit with a clean working tree.
-2. Run `./push-build.sh build`. It checks that `pom.xml`, `pom_confluent.xml` and `Utils.VERSION` hold the same version, builds with `pom_confluent.xml` in `maven:3.9.16-eclipse-temurin-8`, and runs the patch tests (`SnowflakeTableSchemaResolverTest`, `SnowflakeColumnTypeMapperTest` and `FetchSchemaClientTest`), which must pass. It then checks the jar has no top-level Bouncy Castle classes and that the Maven metadata bundled in the jar (`pom.properties`) shows jackson 2.18.12 and guava 33.7.2-jre, writes `target/<jar>.sha256` and `target/<jar>.commit` (the commit it built), and prints the sha256.
-3. Log in: `aws sso login --profile leap-shared-dev-admin`.
-4. Run `./push-build.sh publish`. It stops before any S3 call on a dirty tree, if the jar no longer matches `target/<jar>.sha256`, if HEAD is not the commit in `target/<jar>.commit`, or if that commit is not on origin's default branch. It uploads the jar to `s3://leap-build-artifacts-persistent/snowflake-kafka-connector/<version>/snowflake-kafka-connector-<version>.jar` with the sha256 and the built commit as object metadata, then downloads it and compares the sha256. It never replaces an existing object. If the object is already there with the same sha256 (a rerun), it exits 0. If it is there with a different sha256, it fails.
-5. Put the printed sha256 next to the connector version in streaming-apps.
+1. Check out the merged `upstream-3.5.<n>` branch.
+2. Log in: `aws sso login --profile leap-shared-dev-admin`. The script uses that profile, or `AWS_PROFILE` if it is set.
+3. Run `./push-build.sh`. It checks that `pom.xml`, `pom_confluent.xml` and `Utils.VERSION` hold the same version, builds with `pom_confluent.xml` in `maven:3.9.16-eclipse-temurin-8`, and runs the patch tests (`SnowflakeTableSchemaResolverTest`, `SnowflakeColumnTypeMapperTest` and `FetchSchemaClientTest`), which must pass. It then checks the jar has no top-level Bouncy Castle classes and that the Maven metadata bundled in the jar (`pom.properties`) shows jackson 2.18.12 and guava 33.7.2-jre, and prints the jar's sha256. Last, it uploads the jar to `s3://leap-build-artifacts-persistent/snowflake-kafka-connector/<version>/snowflake-kafka-connector-<version>.jar`. It never replaces an existing object: if that version is already published, it fails. Raise the version to publish a new jar.
+4. Put the printed sha256 next to the connector version in streaming-apps. streaming-apps pins it and checks the downloaded jar against it when it builds the image.
 
 ## Full unit suite compare
 
@@ -59,12 +58,13 @@ docker run --rm --network none -v "$PWD":/src -v snowflake-kafka-connector-m2:/r
 ## Moving to the next 3.5.x
 
 1. Fetch the new upstream tag: `git fetch https://github.com/snowflakedb/snowflake-kafka-connector.git tag v3.5.<n>`.
-2. Start from the branch the previous upgrade PR came from (kept on origin after merge), not the default branch. Upgrade PRs are squash-merged, so the default branch does not contain upstream's later tags, and a rebase from it would replay upstream's own changes. Name the new branch `lucerna-3.5.<n>`. Run `git checkout -b lucerna-3.5.<n> origin/<previous upgrade branch>`, then `git rebase --onto v3.5.<n> <previous upstream tag>`.
-3. Fix any conflicts in `TableSchemaResolver.java` and `SnowflakeTableSchemaResolverTest.java`. Delete any workflow upstream added under `.github/workflows/`.
-4. Set the version to `3.5.<n>-lucerna.1` in `pom.xml`, `pom_confluent.xml` and `Utils.VERSION`. Keep bcpkix-fips 1.0.3 `provided` in `pom_confluent.xml`.
-5. If upstream changed its jackson or guava versions, update the versions `push-build.sh build` checks.
-6. Run the patch tests, and compare the full unit suite with the untouched upstream tag as in "Full unit suite compare".
-7. Push `lucerna-3.5.<n>` and open the PR against the default branch. Keep the branch on origin after merge, because the next move starts from it. After review and merge, build and publish as above, then point streaming-apps at the new version and sha256.
+2. Push the tag as is to a new base branch: `git push origin 'v3.5.<n>^{commit}:refs/heads/upstream-3.5.<n>'`. Do not change this branch by hand; our changes reach it only through the upgrade PR.
+3. Start from the previous base branch, `upstream-3.5.<previous>`, not the default branch. Upgrade PRs are squash-merged, so that branch holds the previous upstream tag plus one commit with our changes. Name the new branch `lucerna-3.5.<n>`. Run `git checkout -b lucerna-3.5.<n> origin/upstream-3.5.<previous>`, then `git rebase --onto v3.5.<n> v3.5.<previous>`.
+4. Fix any conflicts in `TableSchemaResolver.java` and `SnowflakeTableSchemaResolverTest.java`. Delete any workflow upstream added under `.github/workflows/`.
+5. Set the version to `3.5.<n>-lucerna.1` in `pom.xml`, `pom_confluent.xml` and `Utils.VERSION`. Keep bcpkix-fips 1.0.3 `provided` in `pom_confluent.xml`.
+6. If upstream changed its jackson or guava versions, update the versions `push-build.sh` checks.
+7. Run the patch tests, and compare the full unit suite with the untouched upstream tag as in "Full unit suite compare".
+8. Push `lucerna-3.5.<n>` and open the PR against `upstream-3.5.<n>`, not the default branch. After review and merge, build and publish from `upstream-3.5.<n>` as above, then point streaming-apps at the new version and sha256.
 
 ## Dependabot alerts
 
